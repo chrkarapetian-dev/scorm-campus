@@ -64,8 +64,8 @@ class AssignmentTest extends TestCase
         return [
             'ai_probability' => $probability, 'reason' => 'Սա մոտավոր գնահատում է՝ հիմնված տեքստի կրկնվող ձևակերպումների վրա։',
             'indicators' => [
-                ['category' => 'formulaic_structure', 'quote' => 'Կայուն զարգացման', 'explanation' => 'Կաղապարային կառուցվածք։'],
-                ['category' => 'generic_exposition', 'quote' => 'Օրինակ՝', 'explanation' => 'Ընդհանուր ձևակերպում։'],
+                ['category' => 'formulaic_structure', 'quote' => 'օգնում են գնահատել համայնքի փոփոխությունները', 'explanation' => 'Կաղապարային կառուցվածք։'],
+                ['category' => 'generic_exposition', 'quote' => 'ջրի որակի փոփոխությունը համեմատում ենք նախորդ տարվա հետ', 'explanation' => 'Ընդհանուր ձևակերպում։'],
             ],
             'counter_indicators' => ['Ձևակերպումները կարող են գրված լինել սովորողի կողմից։'],
         ];
@@ -256,6 +256,71 @@ class AssignmentTest extends TestCase
         $this->fakeOpenAi(['assignment_detection' => [array_replace($this->detection(), $override)], 'assignment_grading' => [$this->grade()]]);
         $this->submit()->assertStatus(503);
         $this->assertUnscoredFailure();
+        Http::assertSentCount(2);
+    }
+
+    public static function unsupportedEvidence(): array
+    {
+        $first = 'օգնում են գնահատել համայնքի փոփոխությունները';
+
+        return [
+            'single word' => [$first, 'Օրինակ՝'],
+            'overlap' => [$first, 'համայնքի փոփոխությունները։ Ջրի որակը և կրթության հասանելիությունը'],
+            'partial word' => [$first, 'կրթության հասանելիությունը կարևոր ե'],
+            'same passage twice' => [$first, 'ՕԳՆՈՒՄ ԵՆ գնահատել, համայնքի փոփոխությունները'],
+            'question with punctuation changed' => [$first, 'Ինչպես կարող են կայուն զարգացման ինդիկատորներն ու համաթվերը'],
+            'course with spelling and spacing changed' => [$first, "Տնտեսության  եւ շրջակա\u{200B} միջավայրի փոփոխությունները"],
+            'source padded with a connector' => [$first, 'Այսպիսով՝ ջրի որակը չափելի տվյալ է։'],
+        ];
+    }
+
+    #[DataProvider('unsupportedEvidence')]
+    public function test_unsupported_high_estimate_is_unscored_and_retryable(string $first, string $second): void
+    {
+        $answer = str_contains(self::ANSWER, $second) ? self::ANSWER : self::ANSWER.' '.$second;
+        $detection = $this->detection(50);
+        $detection['indicators'][0]['quote'] = $first;
+        $detection['indicators'][1]['quote'] = $second;
+        $this->fakeOpenAi(['assignment_detection' => [$detection, $this->detection(20)], 'assignment_grading' => [$this->grade(), $this->grade()]]);
+
+        $this->submit(['student_response' => $answer])->assertStatus(503);
+        $this->assertUnscoredFailure();
+        $this->submit(['student_response' => $answer])->assertOk()->assertJsonPath('final_score', 85);
+        $this->assertDatabaseCount('assignment_submissions', 1);
+        Http::assertSentCount(4);
+    }
+
+    public function test_any_two_independent_passages_can_support_a_high_estimate(): void
+    {
+        $detection = $this->detection(80);
+        array_unshift($detection['indicators'], ['category' => 'repetitive_patterns', 'quote' => 'Օրինակ՝', 'explanation' => 'Կրկնություն։']);
+        $this->fakeOpenAi(['assignment_detection' => [$detection], 'assignment_grading' => [$this->grade()]]);
+
+        $this->submit()->assertOk()->assertJsonPath('status', 'flagged')->assertJsonPath('final_score', 0)
+            ->assertJsonPath('ai_probability', 80)->assertJsonPath('feedback', null);
+        Http::assertSentCount(2);
+    }
+
+    public function test_only_detection_gets_source_and_repetition_counts_before_estimating(): void
+    {
+        $answer = self::ANSWER."\n   \nԻնչպես կարող են կայուն զարգացման ինդիկատորներն ու համաթվերը։"
+            ."\nՋրի որակը չափելի տվյալ է։ ՋՐԻ որակը չափելի, տվյալ է։";
+        $this->fake(29);
+        $this->submit(['student_response' => $answer])->assertOk()->assertJsonPath('ai_probability', 29)->assertJsonPath('final_score', 85);
+
+        foreach (Http::recorded() as [$request]) {
+            $input = $this->sentInput($request);
+            if ($request['text']['format']['name'] === 'assignment_grading') {
+                $this->assertSame(['student_answer' => $answer], $input);
+
+                continue;
+            }
+            $this->assertSame($answer, $input['student_answer']);
+            $this->assertSame(6, $input['observations']['sentences']);
+            $this->assertSame(1, $input['observations']['repeated_sentences']);
+            $this->assertSame(18, $input['observations']['source_matched_words']);
+            $this->assertSame(['indicators', 'counter_indicators', 'reason', 'ai_probability'], $request['text']['format']['schema']['required']);
+        }
         Http::assertSentCount(2);
     }
 
