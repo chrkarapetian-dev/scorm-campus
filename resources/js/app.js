@@ -138,11 +138,11 @@ function renderFeaturedCourse(item) {
     selectAssistantCourse(item);
     if (reflectionCourseId !== item.id) {
         if (reflectionCourseId) reflections.set(reflectionCourseId, {
-            answer: $('open-answer').value,
+            answer: answerField.value,
             result: [...$('evaluation-result').childNodes],
         });
         const reflection = reflections.get(item.id);
-        $('open-answer').value = reflection?.answer ?? '';
+        answerField.value = reflection?.answer ?? '';
         $('evaluation-result').replaceChildren(...(reflection?.result ?? []));
         reflectionCourseId = item.id;
     }
@@ -444,17 +444,21 @@ let assignmentBusy = false;
 let pendingAssignmentCourseId = null;
 let historyRequest = 0;
 let historyBefore = null;
-const assignmentAnswer = () => $('open-answer').value.replace(/^[\s\u200B]+|[\s\u200B]+$/gu, '');
+const answerField = $('open-answer');
+let lastAnswerValue = answerField.value;
+const answerTransferTypes = new Set(['insertFromPaste', 'insertFromPasteAsQuotation', 'insertFromDrop', 'insertFromYank']);
+const assignmentAnswer = () => answerField.value.replace(/^[\s\u200B]+|[\s\u200B]+$/gu, '');
 const assignmentMessage = (key, values = {}) => Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`:${name}`, value), assignmentText[key]);
 
 function syncAnswer() {
+    lastAnswerValue = answerField.value;
     const count = Array.from(assignmentAnswer()).length;
     const valid = count >= 200 && count <= 6000;
     $('answer-count').textContent = count;
     $('open-answer-validation').textContent = count > 6000 ? assignmentText.maximum : valid ? assignmentText.ready : assignmentMessage('remaining', { count: 200 - count });
     $('evaluate-answer').disabled = assignmentBusy || !valid;
     $('evaluate-answer').textContent = assignmentBusy ? assignmentText.loading : assignmentText.submit;
-    $('open-answer').readOnly = assignmentBusy && pendingAssignmentCourseId === reflectionCourseId;
+    answerField.readOnly = assignmentBusy && pendingAssignmentCourseId === reflectionCourseId;
     $('open-question').setAttribute('aria-busy', String(assignmentBusy && pendingAssignmentCourseId === reflectionCourseId));
 }
 
@@ -505,7 +509,34 @@ function evaluationElement(data) {
     return box;
 }
 
-$('open-answer').addEventListener('input', syncAnswer);
+for (const type of ['paste', 'contextmenu', 'dragenter', 'drop']) {
+    answerField.addEventListener(type, event => event.preventDefault());
+}
+answerField.addEventListener('dragover', event => {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+});
+answerField.addEventListener('keydown', event => {
+    const pasteShortcut = (event.ctrlKey || event.metaKey) && !event.altKey
+        && (event.key.toLowerCase() === 'v' || event.code === 'KeyV');
+    if (pasteShortcut || (event.shiftKey && event.key === 'Insert')) event.preventDefault();
+});
+for (const type of ['mousedown', 'mouseup', 'auxclick']) {
+    answerField.addEventListener(type, event => {
+        if (event.button === 1) event.preventDefault();
+    });
+}
+answerField.addEventListener('beforeinput', event => {
+    if (answerTransferTypes.has(event.inputType)) event.preventDefault();
+});
+answerField.addEventListener('input', event => {
+    // Some platform edits arrive without a cancelable beforeinput event.
+    if (answerTransferTypes.has(event.inputType)) {
+        answerField.value = lastAnswerValue;
+        return;
+    }
+    syncAnswer();
+});
 $('evaluate-answer').addEventListener('click', async () => {
     if (assignmentBusy) return;
     const answer = assignmentAnswer();
